@@ -1,0 +1,1357 @@
+name: Cloud-Android-Build
+run-name: Cloud APK ${{ github.event.client_payload.task_id || inputs.BUSINESS_TASK_ID || github.run_id }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      BUSINESS_TASK_ID:
+        description: '外部业务编译任务ID'
+        required: false
+        default: ''
+      target_variant:
+        description: '编译变体：release / debug'
+        required: false
+        default: 'release'
+      runtime_apk_url:
+        description: 'Flutter 工程：内含 Android 运行时的官方 APK 直链（仓库已内置运行时可留空）'
+        required: false
+        default: ''
+  repository_dispatch:
+    types: [build_apk]
+
+# v80 新增：actions:write 权限，供"构建前清理历史产物"步骤删除旧 artifact 腾配额
+# v82 新增：contents:write 供"APK 发到 Release 资产"步骤上传（不占 Actions 500MB 配额）
+# v82：清理脚本同步删除当前 run 残留 artifact + 检测 507 配额满 + 保留最近 2 条旧 run
+permissions:
+  contents: write
+  actions: write
+
+env:
+  # v65：以下均为"YML 内置默认值"——仅在源码包未声明对应配置时兜底使用。
+  # 实际构建环境由 detect_env 步骤从源码包自适应检测：
+  #   源码声明 compileSdk/buildToolsVersion/ndkVersion/jvmTarget/gradle wrapper → 用源码值
+  #   源码缺失 → 用以下默认值
+  JDK_VERSION: 17
+  FALLBACK_GRADLE_VERSION: "8.14"
+  OUTPUT_BUILD_RESULT: build-result.json
+  # v108：Flutter 工程兜底值（仅当源码未声明对应配置时使用）
+  FALLBACK_FLUTTER_VERSION: "3.41.10-ohos-0.0.2-beta.operit.25.2"
+  FALLBACK_RUST_TOOLCHAIN: "stable"
+  # v129：release 不带调试符号 + 关增量，target 目录能小一大截（磁盘吃紧时直接决定能不能编译完）
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  # v132：并行度降一档，峰值内存随之下降（4 核机器上 3 个 rustc 与 4 个差别不大）
+  # v137：再降到 1 —— 12-26 run 51915585952 的心跳显示 2 个 rustc 同时把 7.7 GB runner 的内存
+  #       压到 0（swap 也被吃满 2 GB）后整机被 SIGTERM，Rust 单进程峰值才是真正的天花板。
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # v137：BoringSSL 走 CMake+Ninja，默认吃满所有核；限到 1 让 clang++ 不再和 rustc 抢内存
+  CMAKE_BUILD_PARALLEL_LEVEL: "1"
+
+jobs:
+  build_all:
+    name: 编译 APK (${{ github.event.client_payload.task_id || inputs.BUSINESS_TASK_ID || github.run_id }} / ${{ github.event.client_payload.target_variant || inputs.target_variant || 'release' }})
+    runs-on: ubuntu-latest
+    # v108：60 → 240。Flutter+Rust 冷构建要拉定制 Flutter SDK / V8 预编译包 / cargo / pnpm 依赖，
+    # 官方 CI 自己给的预算是 180 分钟（windows runner，4 核），60 分钟必超时。
+    # v137：240 → 350。7.7 GB / 2 核的私有仓库 runner 上必须单进程编译（内存所限），
+    # 耗时会比 4 核翻倍以上，240 分钟可能刚好不够；超时不计费，只是兜底上限。
+    timeout-minutes: 350
+    env:
+      BUSINESS_TASK_ID: ${{ github.event.client_payload.task_id || inputs.BUSINESS_TASK_ID || github.run_id }}
+      CURRENT_VARIANT: ${{ github.event.client_payload.target_variant || inputs.target_variant || 'release' }}
+
+    steps:
+      - name: 拉取仓库代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ github.event.client_payload.branch || github.ref_name }}
+
+      # v118：Flutter(fork)+Rust+Emscripten+NDK 这种工程，光依赖就要 15-25 GB，
+      # 而 ubuntu-latest 初始可用约 14 GB。磁盘打满会直接把 runner 打死——
+      # 表现就是 job 停在某一步、后面 always() 的步骤全不跑：既没有制品，也没有失败日志。
+      - name: 释放磁盘空间（v118）
+        if: always()
+        run: |
+          echo "OPERIT_STEP=释放磁盘空间" >> "$GITHUB_ENV"
+          echo "释放前："
+          df -h / | tail -1
+          # v129：12-25 四次 run 全部「长时间静默 → shutdown signal」，且有一次死在「提取 APK」步的
+          # mkdir 上（磁盘满时 mkdir 才会失败）。Rust target + 两个 NDK + emsdk + V8 很容易吃光 27 GB。
+          # 这里逐项打印大小再删，把可用空间尽量顶到 40 GB 以上。
+          free_of() {
+            local d="$1"
+            [ -e "$d" ] || return 0
+            local sz
+            sz=$(sudo du -sh "$d" 2>/dev/null | awk '{print $1}')
+            sudo rm -rf "$d" 2>/dev/null || true
+            echo "  删除 $d（${sz:-?}）"
+          }
+          for d in /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                   /usr/share/swift /opt/ghc /usr/local/ghc /usr/share/miniconda \
+                   /usr/local/share/powershell /opt/microsoft /usr/share/gradle \
+                   /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator \
+                   /opt/hostedtoolcache; do
+            free_of "$d"
+          done
+          for d in /usr/local/lib/android/sdk/ndk/2[0-5].*; do
+            [ -d "$d" ] && free_of "$d"
+          done
+          sudo apt-get clean > /dev/null 2>&1 || true
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+          rm -rf ~/.cache/pip ~/.npm ~/.cache/yarn ~/.cache/ms-playwright 2>/dev/null || true
+          docker image prune -af > /dev/null 2>&1 || true
+          echo "剩余大目录（Top 8）："
+          sudo du -xh --max-depth=2 / 2>/dev/null | sort -rh | head -8 || true
+          echo "释放后："
+          df -h / | tail -1
+          AVAIL=$(df -Pm / | awk 'NR==2 {print int($4/1024)}')
+          echo "可用空间：${AVAIL} GB"
+          if [ "${AVAIL:-0}" -lt 12 ]; then
+            echo "::warning::可用磁盘只有 ${AVAIL} GB，Flutter+Rust 构建建议 ≥12 GB"
+          fi
+
+      # v80→v82 核心修复：构建开始前清理 Actions 存储三件套（产物 + 缓存 + 旧流水线）。
+      # v80 只删 artifacts，实测「删除 0 个」却仍报配额——真元凶是历史 Gradle/依赖 caches，
+      # 它们与产物共用同一份 500MB 配额。v81 三类全清，全程 continue-on-error 绝不阻塞编译上传。
+      # v82 改进：
+      #  - 同时删除本次 run 的历史 artifact（上次失败残留）
+      #  - 旧流水线保留最近 2 条（vs v81 的 10 条），激进释放日志空间
+      #  - 检测 507 Insufficient Storage，输出明确警告便于用户手动清理
+      - name: 清理 Actions 存储腾配额（v82）
+        uses: actions/github-script@v7
+        continue-on-error: true
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const mb = function (b) { return (b / 1048576).toFixed(1); };
+            const DONE = ['completed', 'success', 'failure', 'cancelled', 'skipped'];
+
+            // 1) 缓存：Gradle 依赖缓存是配额最大头（v80 漏掉的关键元凶）
+            let cacheDel = 0, cacheFail = 0, cacheBytes = 0;
+            for (let page = 1; page <= 10; page++) {
+              const r = await github.rest.actions.getActionsCacheList({ owner, repo, per_page: 100, page });
+              const cs = r.data.artifact_caches || [];
+              if (cs.length === 0) break;
+              for (const c of cs) {
+                try {
+                  await github.rest.actions.deleteActionsCacheById({ owner, repo, cache_id: c.id });
+                  cacheDel++;
+                  cacheBytes += (c.size_in_bytes || 0);
+                } catch (e) {
+                  // 507 Insufficient Storage = 配额已满，后续删除也会失败
+                  if (e.status === 507) {
+                    core.warning('v82: 配额已满(507)，无法删除缓存。请在 GitHub UI 手动清理。');
+                    cacheFail = 999; break;
+                  }
+                  cacheFail++;
+                }
+              }
+              if (cs.length < 100) break;
+              if (cacheFail === 999) break;
+            }
+
+            // 2) 全部产物：本仓库所有 artifacts（含本次 run 的历史残留，v82 新增）
+            let artDel = 0, artFail = 0, artBytes = 0;
+            for (let page = 1; page <= 10; page++) {
+              const r = await github.rest.actions.listArtifactsForRepo({ owner, repo, per_page: 100, page });
+              const items = r.data.artifacts || [];
+              if (items.length === 0) break;
+              for (const a of items) {
+                try {
+                  await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: a.id });
+                  artDel++;
+                  artBytes += (a.size_in_bytes || 0);
+                } catch (e) {
+                  if (e.status === 507) {
+                    core.warning('v82: 配额已满(507)，无法删除产物。请在 GitHub UI 手动清理。');
+                    artFail = 999; break;
+                  }
+                  artFail++;
+                }
+              }
+              if (items.length < 100) break;
+              if (artFail === 999) break;
+            }
+
+            // 3) 旧流水线：只删已结束的，保留最近 2 条（v82 从 10 改 2，激进释日志空间）
+            let runDel = 0, runFail = 0;
+            const allRuns = [];
+            for (let page = 1; page <= 5; page++) {
+              const r = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, per_page: 100, page });
+              const rs = r.data.workflow_runs || [];
+              for (const x of rs) allRuns.push(x);
+              if (rs.length < 100) break;
+            }
+            allRuns.sort(function (a, b) { return new Date(b.created_at) - new Date(a.created_at); });
+            const doomed = allRuns.filter(function (x) {
+              return DONE.indexOf(x.status) >= 0 && x.id !== context.runId;
+            }).slice(2);
+            for (const x of doomed) {
+              try {
+                await github.rest.actions.deleteWorkflowRun({ owner, repo, run_id: x.id });
+                runDel++;
+              } catch (e) { runFail++; }
+            }
+
+            core.info('v82 清理 Actions 存储 | 缓存: 删 ' + cacheDel + ' 份/约 ' + mb(cacheBytes) +
+              ' MB(失败' + cacheFail + ') | 产物: 删 ' + artDel + ' 个/约 ' + mb(artBytes) +
+              ' MB(失败' + artFail + ') | 流水线: 删 ' + runDel + ' 条(失败' + runFail + ')');
+            if (cacheDel + artDel + runDel === 0) {
+              core.warning('v82 未删除任何内容：本仓库已空，配额很可能被同账户其他私有仓库占满，' +
+                '请在 https://github.com/<owner>/<repo>/settings/actions 手动清理');
+            }
+
+      - name: 初始化构建结果
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os
+          data = {
+              "task_id": os.environ.get("BUSINESS_TASK_ID", ""),
+              "businessTaskId": os.environ.get("BUSINESS_TASK_ID", ""),
+              "variant": os.environ.get("CURRENT_VARIANT", "release"),
+              "status": "success",
+              "errorCount": 0,
+              "errorSummary": "",
+              "finalized": False,
+              "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open(os.environ["OUTPUT_BUILD_RESULT"], "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+          cat "$OUTPUT_BUILD_RESULT"
+
+      - name: 解压源码包（v109：分片合并 + zip/tar.gz/tar.bz2/tar.xz/tar 多格式）
+        if: hashFiles('source.zip') != '' || hashFiles('source.zip.part*') != ''
+        run: |
+          set -uo pipefail
+          # v109：App 端大文件按 8MB 切片上传为 source.zip.part001/002/…，这里按序号拼回整包
+          if ls source.zip.part* >/dev/null 2>&1; then
+            echo "检测到 $(ls source.zip.part* | wc -l) 个分片，开始合并……"
+            cat source.zip.part* > source.zip
+            rm -f source.zip.part*
+          fi
+          if [ ! -f source.zip ]; then
+            echo "未找到源码包，跳过解压"
+            exit 0
+          fi
+          MAGIC=$(head -c 4 source.zip | od -An -tx1 | tr -d ' \n')
+          echo "源码包 $(wc -c < source.zip) 字节，魔数 ${MAGIC}"
+          case "$MAGIC" in
+            504b*)
+              echo "格式：zip"
+              unzip -o -q source.zip -d ./
+              ;;
+            1f8b*)
+              echo "格式：tar.gz"
+              tar -xzf source.zip
+              ;;
+            425a68*)
+              echo "格式：tar.bz2"
+              bunzip2 -c source.zip | tar -xf -
+              ;;
+            fd377a585a00*)
+              echo "格式：tar.xz"
+              tar -xJf source.zip
+              ;;
+            *)
+              echo "魔数未识别，按 tar / zip 兜底尝试"
+              tar -xf source.zip 2>/dev/null || unzip -o -q source.zip -d ./
+              ;;
+          esac
+          rm -f source.zip
+          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ] && [ ! -f build.gradle ] && [ ! -f build.gradle.kts ]; then
+            PROJECT_FILE=$(find . -mindepth 2 -maxdepth 3 -type f \( -name settings.gradle -o -name settings.gradle.kts -o -name build.gradle -o -name build.gradle.kts \) -not -path './.git/*' -not -path './.github/*' | head -1)
+            if [ -n "${PROJECT_FILE}" ]; then
+              PROJECT_ROOT=$(dirname "${PROJECT_FILE}")
+              echo "检测到嵌套工程根目录: ${PROJECT_ROOT}，提升到工作区根目录"
+              cp -a "${PROJECT_ROOT}"/. .
+            fi
+          fi
+          ls -la | head -20
+
+      - name: 规范化构建变体
+        run: |
+          VARIANT=$(printf '%s' "$CURRENT_VARIANT" | tr '[:upper:]' '[:lower:]')
+          case "$VARIANT" in
+            debug) VARIANT_CAP="Debug" ;;
+            release) VARIANT_CAP="Release" ;;
+            *)
+              echo "不支持的 target_variant=$CURRENT_VARIANT，仅允许 debug/release，自动回退 release"
+              VARIANT="release"
+              VARIANT_CAP="Release"
+              ;;
+          esac
+          echo "CURRENT_VARIANT=$VARIANT" >> "$GITHUB_ENV"
+          echo "VARIANT_CAP=$VARIANT_CAP" >> "$GITHUB_ENV"
+
+      - name: 从源码包检测构建环境与工程类型（v108：Gradle / Flutter+Rust 自适应）
+        id: detect_env
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, os, json
+
+          root = pathlib.Path('.')
+          BAD = {'.git', 'build', '.dart_tool', 'node_modules', '.gradle', 'target', '.fvm', '.cxx', 'dist'}
+
+          def depth(p):
+              return len(p.parts)
+
+          def usable(p, max_depth):
+              return depth(p) <= max_depth and not any(part in BAD for part in p.parts)
+
+          # ---------- 工程类型：pubspec.yaml → Flutter（同时有 Cargo.toml 则一并装 Rust） ----------
+          pubspecs = sorted(
+              (p for p in root.rglob('pubspec.yaml') if usable(p, 5)),
+              key=lambda p: (depth(p), len(str(p))),
+          )
+          flutter_dir = ''
+          if pubspecs:
+              parent = str(pubspecs[0].parent).replace('\\', '/')
+              flutter_dir = '' if parent == '.' else parent
+          has_rust = 'true' if any(usable(p, 6) for p in root.rglob('Cargo.toml')) else 'false'
+          project_type = 'flutter' if pubspecs else 'gradle'
+
+          # ---------- Gradle 侧：compileSdk / buildTools / ndk / jvmTarget / wrapper ----------
+          gradle_files = [p for p in root.rglob('build.gradle*') if usable(p, 8)]
+          text = '\n'.join(p.read_text(encoding='utf-8', errors='ignore') for p in gradle_files)
+
+          def pick(pattern, default):
+              m = re.search(pattern, text, re.I)
+              return m.group(1) if m else default
+
+          compile_sdk = pick(r'compileSdk(?:Version)?\s*(?:=|\s)\s*["\']?(\d+)', '')
+          if not compile_sdk:
+              compile_sdk = '36' if project_type == 'flutter' else '35'
+          build_tools = pick(r'buildToolsVersion\s*(?:=|\s)\s*["\']([^"\']+)', '')
+          # v108：只认字面量版本号；写成 flutter.ndkVersion 之类的表达式时留空，由 Flutter 分支事后补装
+          ndk = pick(r'ndkVersion\s*(?:=|\s)\s*["\']([0-9][0-9.]*)["\']', '')
+          jvm = pick(r'(?:jvmTarget|JavaVersion\.VERSION_)\s*(?:=|\s)*["\']?(\d+)', '17')
+
+          wrappers = sorted(
+              (p for p in root.rglob('gradle-wrapper.properties') if usable(p, 9)),
+              key=lambda p: depth(p),
+          )
+          gradle = '8.7'
+          if wrappers:
+              m = re.search(r'gradle-([0-9.]+)-(?:bin|all)\.zip', wrappers[0].read_text(errors='ignore'))
+              if m:
+                  gradle = m.group(1)
+
+          # ---------- Rust 工具链：rust-toolchain.toml → CI workflow 常量 → 兜底 ----------
+          rust = os.environ.get('FALLBACK_RUST_TOOLCHAIN') or 'stable'
+          found = False
+          for name in ('rust-toolchain.toml', 'rust-toolchain'):
+              f = root / name
+              if f.is_file():
+                  m = re.search(r'channel\s*=\s*["\']([^"\']+)', f.read_text(errors='ignore'))
+                  if m:
+                      rust = m.group(1)
+                      found = True
+                      break
+          if not found:
+              wf = list((root / '.github' / 'workflows').glob('*.yml')) + list((root / '.github' / 'workflows').glob('*.yaml'))
+              for p in sorted(wf):
+                  m = re.search(r'RUST_TOOLCHAIN_VERSION:\s*["\']?([0-9][^"\'\s]*)', p.read_text(errors='ignore'))
+                  if m:
+                      rust = m.group(1)
+                      break
+
+          # ---------- Flutter 版本与源：.fvmrc（钉版本，可指 fork）→ 兜底 ----------
+          flutter_version = os.environ.get('FALLBACK_FLUTTER_VERSION') or '3.24.0'
+          flutter_url = ''
+          for f in sorted((p for p in root.rglob('.fvmrc') if usable(p, 5)), key=lambda p: depth(p)):
+              try:
+                  cfg = json.loads(f.read_text(errors='ignore'))
+              except Exception:
+                  continue
+              if cfg.get('flutter'):
+                  flutter_version = str(cfg['flutter'])
+                  flutter_url = str(cfg.get('flutterUrl') or '')
+                  break
+
+          java = '8' if jvm in ('1.8', '8') else ('11' if jvm == '11' else ('21' if jvm == '21' else '17'))
+          values = [
+              ('project_type', project_type),
+              ('flutter_dir', flutter_dir),
+              ('has_rust', has_rust),
+              ('flutter_version', flutter_version),
+              ('flutter_url', flutter_url),
+              ('rust', rust),
+              ('jdk', java),
+              ('gradle', gradle),
+              ('compile_sdk', compile_sdk),
+              ('build_tools', build_tools),
+              ('ndk', ndk),
+          ]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              for k, v in values:
+                  f.write(f'{k}={v}\n')
+          print(f'工程类型={project_type} flutter目录={flutter_dir or "."} 含Rust={has_rust}')
+          print(f'Flutter={flutter_version} 源={flutter_url or "官方"} Rust工具链={rust}')
+          print(f'compileSdk={compile_sdk}, buildTools={build_tools or "AGP默认"}, ndk={ndk or "未声明"}, JDK={java}, Gradle={gradle}')
+          PY
+
+      - name: 设置 JDK（源码配置优先，缺失时使用 YML 默认）
+        uses: actions/setup-java@v5
+        with:
+          java-version: ${{ steps.detect_env.outputs.jdk }}
+          distribution: 'temurin'
+
+      # v77：彻底移除 actions/cache——Gradle 缓存与 Artifacts 共用 500MB 存储配额，
+      # 每次构建按 hash 存新缓存（单份几百 MB），几版即占满配额导致 upload-artifact 失败
+      # （Failed to CreateArtifact: Artifact storage quota has been hit）。
+      # 移除后每次构建全量拉依赖（约多 3-5 分钟），但配额只被 APK 产物占用，一劳永逸。
+      # 存量缓存用 App 存储管理页「清缓存」按钮清理。
+
+      - name: 自动补全 gradle wrapper（源码 wrapper 优先，缺失时使用 YML 默认版本）
+        if: steps.detect_env.outputs.project_type != 'flutter'
+        run: |
+          if [ ! -f "./gradlew" ]; then
+            GRADLE_VER="${{ steps.detect_env.outputs.gradle }}"
+            echo "源码无 gradlew，使用 Gradle ${GRADLE_VER} 生成 wrapper（源码检测值优先）"
+            gradle wrapper --gradle-version "${GRADLE_VER}"
+          fi
+          chmod +x ./gradlew
+
+      - name: 安装源码声明的 Android SDK 组件
+        if: steps.detect_env.outputs.project_type != 'flutter'
+        shell: bash
+        run: |
+          COMPILE_SDK="${{ steps.detect_env.outputs.compile_sdk }}"
+          BT="${{ steps.detect_env.outputs.build_tools }}"
+          if [ -n "$COMPILE_SDK" ]; then
+            echo "安装 platforms;android-$COMPILE_SDK"
+            yes | sdkmanager "platforms;android-$COMPILE_SDK" >/dev/null 2>&1 || true
+          fi
+          if [ -n "$BT" ]; then
+            echo "安装 build-tools;$BT"
+            yes | sdkmanager "build-tools;$BT" >/dev/null 2>&1 || true
+          fi
+
+      - name: 检测并安装 NDK（源码声明优先，无声明则跳过）
+        if: steps.detect_env.outputs.project_type != 'flutter'
+        run: |
+          NDK_VERSION="${{ steps.detect_env.outputs.ndk }}"
+          if [ -n "$NDK_VERSION" ]; then
+            echo "检测到源码 NDK 版本: $NDK_VERSION，自动安装"
+            echo "ANDROID_NDK_VERSION=$NDK_VERSION" >> "$GITHUB_ENV"
+            yes | sdkmanager "ndk;$NDK_VERSION" 2>&1 | tail -10
+          else
+            echo "源码未声明 ndkVersion，使用 AGP/runner 默认配置"
+          fi
+
+      # v120/v121：boring-sys（BoringSSL 的 Rust 绑定）按**硬编码路径** $SDK/cmake/3.22.1/bin/cmake 调 cmake。
+      # v120 用 sdkmanager 装 cmake;3.22.1 —— 真机 run 51691399051 证实装不上（镜像仓库已无该包），
+      # 于是退回系统 cmake 4.5.1，而构建脚本仍然去找那个不存在的路径 → 还是 ENOENT。
+      # v121 改成「不指望 sdkmanager」：装不上就下官方 3.22.1，最后**无条件把硬编码路径软链到真身**。
+      - name: 安装 Android CMake 3.22.1（v121：sdkmanager 装不上就下官方包 + 软链硬编码路径）
+        if: always()
+        run: |
+          echo "OPERIT_STEP=安装 Android CMake 3.22.1" >> "$GITHUB_ENV"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          TARGET="$SDK/cmake/3.22.1/bin/cmake"
+          echo "ANDROID SDK=$SDK"
+          echo "当前 CMAKE=${CMAKE:-<未设置>}"
+          echo "系统 cmake：$(command -v cmake || echo 无) $(cmake --version 2>/dev/null | head -1)"
+          ls "$SDK/cmake" 2>/dev/null || echo "（$SDK/cmake 不存在）"
+
+          CM=""
+          if [ -x "$TARGET" ]; then
+            CM="$TARGET"
+            echo "SDK 里已有 3.22.1"
+          else
+            echo "→ sdkmanager 尝试安装 cmake;3.22.1"
+            (yes | sdkmanager --sdk_root="$SDK" "cmake;3.22.1" 2>&1 | tail -5) || true
+            if [ -x "$TARGET" ]; then
+              CM="$TARGET"
+            fi
+          fi
+
+          if [ -z "$CM" ]; then
+            echo "→ sdkmanager 装不上，下载官方 CMake 3.22.1"
+            URL="https://github.com/Kitware/CMake/releases/download/v3.22.1/cmake-3.22.1-linux-x86_64.tar.gz"
+            if curl -fsSL --retry 3 -o /tmp/cmake-3.22.1.tgz "$URL"; then
+              sudo tar -xzf /tmp/cmake-3.22.1.tgz -C /opt
+              if [ -x /opt/cmake-3.22.1-linux-x86_64/bin/cmake ]; then
+                CM="/opt/cmake-3.22.1-linux-x86_64/bin/cmake"
+              fi
+            else
+              echo "::warning::官方 CMake 3.22.1 下载失败"
+            fi
+          fi
+
+          if [ -z "$CM" ]; then
+            if command -v cmake > /dev/null 2>&1; then
+              echo "→ 退回系统 cmake"
+              CM="$(command -v cmake)"
+            else
+              echo "::error::runner 上没有任何 cmake，Rust BoringSSL 构建必然失败"
+              exit 1
+            fi
+          fi
+
+          # 关键：不管真身在哪，都把构建脚本写死的路径软链过去
+          sudo mkdir -p "$(dirname "$TARGET")"
+          sudo ln -sf "$CM" "$TARGET"
+          echo "CMAKE=$CM" >> "$GITHUB_ENV"
+          echo "已就绪：$TARGET → $(readlink -f "$TARGET")"
+          # 用构建脚本真正会用的那个路径跑一次，证明软链能解析（不是只存在、不能用）
+          "$TARGET" --version | head -1
+
+          if ! command -v ninja > /dev/null 2>&1; then
+            sudo apt-get install -y ninja-build > /dev/null 2>&1 || true
+          fi
+          if command -v ninja > /dev/null 2>&1; then
+            echo "ninja $(ninja --version)"
+          else
+            echo "::warning::没有 ninja，CMake 的 Ninja 生成器会失败"
+          fi
+      # ==================== v108/v111：Flutter(+Rust) 工程分支 ====================
+      # v111 按上游 Operit2 CI（.github/workflows/android-flutter-build.yml）对齐工具链：
+      #   dart-lang/setup-dart 3.11.5 → fvm 4.3.0 装 .fvmrc 钉的 SDK → Rust 1.95.0 → Node 24
+      # 每个准备步骤先把名字写进 OPERIT_STEP，硬失败时兜底步骤能直接说出是哪一步挂的。
+      # 运行时资产预检放在最前面：缺资产 10 秒内报错，不再白跑 5 分钟。
+      - name: 预检运行时资产（v111）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        shell: bash
+        env:
+          RUNTIME_APK_URL: ${{ github.event.client_payload.runtime_apk_url || inputs.runtime_apk_url || '' }}
+        run: |
+          set -uo pipefail
+          echo "OPERIT_STEP=预检运行时资产" >> "$GITHUB_ENV"
+          DIR="${{ steps.detect_env.outputs.flutter_dir }}"
+          APP="${DIR:+$DIR/}android/app"
+          if ! grep -qs verifyOperitAndroidRuntimeArtifacts "$APP/build.gradle.kts"; then
+            echo "该 Flutter 工程不强制要求运行时资产，预检跳过"
+            exit 0
+          fi
+          MISSING=""
+          for lib in libbash.so liboperit_busybox.so liboperit_loader.so liboperit_proot.so; do
+            [ -f "$APP/src/main/jniLibs/arm64-v8a/$lib" ] || MISSING="$MISSING $lib"
+          done
+          [ -f "$APP/src/main/assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin" ] || MISSING="$MISSING rootfs.tar.gz.bin"
+          if [ -z "$MISSING" ]; then
+            echo "运行时资产齐全"
+            exit 0
+          fi
+          if [ -n "$RUNTIME_APK_URL" ]; then
+            echo "缺少:$MISSING —— 将由运行时 APK 抽取"
+            exit 0
+          fi
+          if [ -f runtime.apk ]; then
+            echo "缺少:$MISSING —— 将用仓库根 runtime.apk"
+            exit 0
+          fi
+          echo "::error::缺少 Android 运行时资产（$MISSING），且仓库未内置、未放 runtime.apk、也没填运行时 APK 直链。"
+          echo "::error::Operit2 可直接填官方 arm64 发布包直链，例如："
+          echo "::error::https://github.com/AAswordman/Operit2/releases/download/v2.0.0-rc.2/operit2-app-android-arm64-v8a-2.0.0-rc.2.apk"
+          exit 1
+
+      - name: 安装 Node.js 24（插件包构建需要 pnpm/corepack）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: 启用 corepack
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        run: |
+          echo "OPERIT_STEP=启用 corepack" >> "$GITHUB_ENV"
+          corepack enable || true
+          node --version
+          corepack --version || true
+
+      - name: 准备插件构建工具 TypeScript 5.9.3（sync_plugin_packages 只认仓库托管编译器）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        run: |
+          echo "OPERIT_STEP=准备插件构建工具 TypeScript" >> "$GITHUB_ENV"
+          if [ -x .ci-tools/typescript/node_modules/.bin/tsc ]; then
+            echo "TypeScript 已就绪"
+          else
+            npm install --prefix .ci-tools/typescript --no-audit --no-fund typescript@5.9.3
+          fi
+          .ci-tools/typescript/node_modules/.bin/tsc --version
+
+      - name: 安装 Emscripten 4.0.10（character_cards 的 usearch WASM 需要）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 4.0.10
+          actions-cache-folder: emsdk-cache
+
+      - name: 导出 Emscripten 编译器 EMXX（usearch/build.py 优先读它）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        run: |
+          echo "OPERIT_STEP=导出 Emscripten 编译器" >> "$GITHUB_ENV"
+          if command -v em++ >/dev/null 2>&1; then
+            echo "EMXX=$(command -v em++)" >> "$GITHUB_ENV"
+            em++ --version | head -1
+          elif [ -f .ci-tools/emsdk/upstream/emscripten/em++.py ]; then
+            echo "EMXX=$GITHUB_WORKSPACE/.ci-tools/emsdk/upstream/emscripten/em++" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未找到 Emscripten：usearch WASM 步骤预计会失败"
+          fi
+
+      - name: 安装系统编译依赖（bindgen 的 libclang、BoringSSL 的 perl/cmake）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        run: |
+          echo "OPERIT_STEP=安装系统编译依赖" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          # v117：lld 提供 wasm-ld —— plugins/packages/external/music_studio 的 DSP 用
+          # `clang --target=wasm32` 编译后由 `wasm-ld` 链接成 studio.wasm，缺它必报 spawnSync wasm-ld ENOENT
+          sudo apt-get install -y -qq libclang-dev clang lld cmake ninja-build pkg-config perl > /dev/null
+          clang --version | head -1
+          # v122：libclang 实际装在 /usr/lib/x86_64-linux-gnu，而 clang-sys 默认不搜这个目录 →
+          # bindgen 报 "Unable to find libclang ... (invalid: [])"。这里显式定位并导出 LIBCLANG_PATH。
+          LIBCLANG=""
+          for cand in \
+            "${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/lib/libclang.so" \
+            ${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/lib/libclang.so \
+            /usr/lib/llvm-*/lib/libclang.so \
+            /usr/lib/llvm-*/lib/libclang.so.*; do
+            if [ -f "$cand" ]; then
+              LIBCLANG="$cand"
+              break
+            fi
+          done
+          if [ -z "$LIBCLANG" ]; then
+            LIBCLANG="$(ldconfig -p | awk '/libclang/{print $NF}' | head -1)"
+          fi
+          if [ -n "$LIBCLANG" ] && [ -f "$LIBCLANG" ]; then
+            export LIBCLANG_PATH="$(dirname "$LIBCLANG")"
+            echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
+            echo "libclang: $LIBCLANG"
+          else
+            echo "::warning::未找到 libclang，bindgen 会报 Unable to find libclang"
+          fi
+          # v123：光有环境变量没用——真机 run 51712362521 里 LIBCLANG_PATH / CMAKE 都写进了 GITHUB_ENV，
+          # 但 cargo 子进程照样看不到（BoringSSL 用的仍是 SDK 硬编码 cmake，bindgen 报 invalid: []），
+          # 说明 flutter→gradle→cargo 这条链上有环节把环境洗掉了。
+          # cargo 自己 config.toml 的 [env] 段由 cargo 直接注入构建脚本，绕开这层洗环境。
+          if [ -n "$LIBCLANG_PATH" ]; then
+            CARGO_CFG="${CARGO_HOME:-$HOME/.cargo}/config.toml"
+            mkdir -p "$(dirname "$CARGO_CFG")"
+            python3 - "$CARGO_CFG" "$LIBCLANG_PATH" <<'PY'
+          import pathlib, sys
+          path, libclang = pathlib.Path(sys.argv[1]), sys.argv[2]
+          text = path.read_text(encoding="utf-8") if path.is_file() else ""
+          out, skipping = [], False
+          for line in text.splitlines():
+              if line.strip().startswith("["):
+                  skipping = line.strip() == "[env]"
+              if not skipping:
+                  out.append(line)
+          body = "\n".join(out).rstrip("\n")
+          block = '[env]\nLIBCLANG_PATH = { value = "%s", force = true }\n' % libclang
+          path.write_text((body + "\n\n" + block) if body else block, encoding="utf-8")
+          print("cargo [env] 已写入：", path)
+          PY
+            grep -A 2 '^\[env\]' "$CARGO_CFG" || true
+          fi
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            for candidate in "${EMSDK:-}/upstream/bin/wasm-ld" "${EMXX%/em++}/../bin/wasm-ld"; do
+              if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+                sudo ln -sf "$candidate" /usr/local/bin/wasm-ld
+                echo "wasm-ld 取自 emsdk：$candidate"
+                break
+              fi
+            done
+          fi
+          command -v wasm-ld && wasm-ld --version | head -1 || echo "::warning::wasm-ld 仍未找到（music_studio 的 DSP 构建会失败）"
+          echo "OPERIT_WASM_TOOL_PATH=/usr/local/bin:/usr/bin" >> "$GITHUB_ENV"
+
+      - name: 安装 bootstrap Dart（fvm 4.3.0 需要新 SDK）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.11.5
+
+      - name: 安装 FVM 并按 .fvmrc 装 Flutter SDK（支持 fork 源）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        run: |
+          set -uo pipefail
+          echo "OPERIT_STEP=安装 FVM / Flutter SDK" >> "$GITHUB_ENV"
+          DIR="${{ steps.detect_env.outputs.flutter_dir }}"
+          dart pub global activate fvm 4.3.0
+          export PATH="$HOME/.pub-cache/bin:$PATH"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          cd "${DIR:-.}"
+          if [ -f .fvmrc ]; then
+            echo ".fvmrc: $(cat .fvmrc | tr -d '\n')"
+            fvm install --skip-pub-get
+            if [ -x .fvm/flutter_sdk/bin/flutter ]; then
+              echo "$PWD/.fvm/flutter_sdk/bin" >> "$GITHUB_PATH"
+              echo "FLUTTER_ROOT=$PWD/.fvm/flutter_sdk" >> "$GITHUB_ENV"
+              .fvm/flutter_sdk/bin/flutter --version
+            else
+              echo "::error::fvm 已执行但 .fvm/flutter_sdk 不存在（fork 源拉取失败？）"
+              exit 1
+            fi
+          else
+            echo "::warning::未找到 .fvmrc，回退官方 Flutter stable"
+            fvm install stable
+            fvm global stable
+            echo "$HOME/fvm/default/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: 安装 Rust 工具链（源码声明优先）
+        if: steps.detect_env.outputs.project_type == 'flutter' && steps.detect_env.outputs.has_rust == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.detect_env.outputs.rust }}
+          targets: aarch64-linux-android
+
+      - name: 安装 Android NDK（Flutter 默认值）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        run: |
+          set -uo pipefail
+          echo "OPERIT_STEP=安装 Android NDK" >> "$GITHUB_ENV"
+          NDK="${{ steps.detect_env.outputs.ndk }}"
+          if [ -z "$NDK" ] && [ -n "${FLUTTER_ROOT:-}" ]; then
+            NDK=$(grep -rhoE 'ndkVersion[^"]*"[0-9.]+"' "$FLUTTER_ROOT/packages/flutter_tools/gradle" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          fi
+          if [ -z "$NDK" ]; then
+            echo "源码未声明 NDK 版本，交给 AGP 自动处理"
+            exit 0
+          fi
+          echo "安装 NDK $NDK（AGP 要求的版本）"
+          (yes | sdkmanager "ndk;$NDK" > /dev/null 2>&1) || echo "::warning::NDK $NDK 安装失败，构建阶段可能再报"
+          ls "$ANDROID_HOME/ndk" 2>/dev/null || true
+
+      - name: 准备 Android 运行时资产（jniLibs + rootfs，Operit 类工程）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        shell: bash
+        env:
+          RUNTIME_APK_URL: ${{ github.event.client_payload.runtime_apk_url || inputs.runtime_apk_url || '' }}
+        run: |
+          set -uo pipefail
+          echo "OPERIT_STEP=准备运行时资产" >> "$GITHUB_ENV"
+          DIR="${{ steps.detect_env.outputs.flutter_dir }}"
+          APP="${DIR:+$DIR/}android/app"
+          JNI="$APP/src/main/jniLibs/arm64-v8a"
+          AST="$APP/src/main/assets/android-runtime/arm64-v8a"
+          HAVE_ALL=1
+          for lib in libbash.so liboperit_busybox.so liboperit_loader.so liboperit_proot.so; do
+            [ -f "$JNI/$lib" ] || HAVE_ALL=0
+          done
+          [ -f "$AST/rootfs.tar.gz.bin" ] || HAVE_ALL=0
+          if [ "$HAVE_ALL" = "1" ]; then
+            echo "运行时资产已随仓库提供，跳过"
+            exit 0
+          fi
+          # v110：优先用仓库根自带的 runtime.apk（一次上传，私有仓库也能用，不必外链）
+          if [ -z "$RUNTIME_APK_URL" ] && [ -f runtime.apk ]; then
+            RUNTIME_APK_URL="$PWD/runtime.apk"
+            echo "使用仓库内置 runtime.apk 抽取运行时资产"
+          fi
+          if [ -z "$RUNTIME_APK_URL" ]; then
+            if grep -qs verifyOperitAndroidRuntimeArtifacts "$APP/build.gradle.kts"; then
+              echo "::error::源码要求 Android 运行时资产（verifyOperitAndroidRuntimeArtifacts），但仓库未内置且未提供 runtime_apk_url。请填写官方 APK 直链，或把 4 个 .so + rootfs.tar.gz.bin 提交进仓库。"
+              exit 1
+            fi
+            echo "通用 Flutter 工程，无需运行时资产，跳过"
+            exit 0
+          fi
+          echo "从运行时 APK 抽取：$RUNTIME_APK_URL"
+          case "$RUNTIME_APK_URL" in
+            /*) cp "$RUNTIME_APK_URL" /tmp/runtime.apk ;;
+            *) curl -fL --retry 3 --retry-delay 5 -o /tmp/runtime.apk "$RUNTIME_APK_URL" ;;
+          esac
+          mkdir -p "$JNI" "$AST"
+          unzip -o -j /tmp/runtime.apk \
+            'lib/arm64-v8a/libbash.so' 'lib/arm64-v8a/liboperit_busybox.so' \
+            'lib/arm64-v8a/liboperit_loader.so' 'lib/arm64-v8a/liboperit_proot.so' \
+            -d "$JNI" || true
+          unzip -o -j /tmp/runtime.apk 'assets/android-runtime/arm64-v8a/*' -d "$AST" || true
+          ls -la "$JNI" "$AST"
+          if [ ! -f "$AST/rootfs.tar.gz.bin" ]; then
+            echo "::error::运行时 APK 内没有 assets/android-runtime/arm64-v8a/rootfs.tar.gz.bin，无法打包"
+            exit 1
+          fi
+
+      - name: 准备签名材料（仓库密钥优先，缺失时生成临时密钥）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        shell: bash
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -uo pipefail
+          echo "OPERIT_STEP=准备签名材料" >> "$GITHUB_ENV"
+          mkdir -p tools/release/secrets
+          if [ -n "${ANDROID_RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 -d > tools/release/secrets/operit2-release.keystore
+            {
+              echo "RELEASE_STORE_FILE=operit2-release.keystore"
+              echo "RELEASE_STORE_PASSWORD=$ANDROID_RELEASE_STORE_PASSWORD"
+              echo "RELEASE_KEY_ALIAS=$ANDROID_RELEASE_KEY_ALIAS"
+              echo "RELEASE_KEY_PASSWORD=$ANDROID_RELEASE_KEY_PASSWORD"
+            } > tools/release/secrets/android-signing.properties
+          else
+            keytool -genkeypair -keystore tools/release/secrets/cloudapk.keystore \
+              -storepass cloudapk -keypass cloudapk -alias cloudapk \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=CloudApk" >/dev/null 2>&1
+            {
+              echo "RELEASE_STORE_FILE=cloudapk.keystore"
+              echo "RELEASE_STORE_PASSWORD=cloudapk"
+              echo "RELEASE_KEY_ALIAS=cloudapk"
+              echo "RELEASE_KEY_PASSWORD=cloudapk"
+            } > tools/release/secrets/android-signing.properties
+            echo "::warning::未配置 ANDROID_RELEASE_* 密钥，本次使用临时自签名密钥（可安装，不能覆盖升级线上版本）"
+          fi
+          cat tools/release/secrets/android-signing.properties
+
+      - name: 加固 Gradle 依赖源（v133：阿里云镜像 502 会禁用整仓，导致 14 个项目配置失败）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "OPERIT_STEP=加固 Gradle 依赖源" >> "$GITHUB_ENV"
+          # ① 直接改源码（用户已授权）：把声明了阿里云镜像的行删掉。
+          # 2026-12-25 run 51851896334：maven.aliyun.com/repository/google 对 org.apiguardian:apiguardian-api:1.1.0
+          # 返回 502，Gradle 8 因此把该仓库整仓禁用（Repository maven is disabled due to earlier error），
+          # 连累 :audioplayers_android 等 14 个项目的 classpath 解析全部失败。
+          # 那个镜像只代理 Google Maven，Central 的构件本来就该走 mavenCentral()。
+          HITS=$(find . -type f \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.properties' \) -not -path '*/build/*' -exec grep -l 'maven\.aliyun\.com' {} + 2>/dev/null || true)
+          if [ -n "$HITS" ]; then
+            echo "命中阿里云镜像的文件："
+            echo "$HITS"
+            for f in $HITS; do
+              sed -i '/maven\.aliyun\.com/d' "$f"
+              echo "已剥离镜像: $f"
+            done
+          else
+            echo "源码里没有阿里云镜像，跳过"
+          fi
+          # ② init.d 兜底：任何插件/子模块再声明镜像也一并剥离，并把官方源放回最前
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/zz-cloudapk-repos.gradle" <<'GRADLE_EOF'
+          def isBad = { r ->
+            try {
+              def u = ''
+              try { u = r.url.toString() } catch (Throwable ignored) { u = '' }
+              u.contains('aliyun.com') || u.contains('jitpack.io')
+            } catch (Throwable ignored) { false }
+          }
+          gradle.beforeSettings { st ->
+            try {
+              st.pluginManagement.repositories { google(); mavenCentral(); gradlePluginPortal() }
+            } catch (Throwable t) { println "[cloudapk] pluginManagement 加固跳过: ${t.message}" }
+          }
+          gradle.beforeProject { p ->
+            [p.buildscript.repositories, p.repositories].each { rh ->
+              try { rh.removeAll(isBad) } catch (Throwable t) { println "[cloudapk] 剥离镜像失败: ${t.message}" }
+            }
+            try { p.buildscript.repositories { google(); mavenCentral(); gradlePluginPortal(); maven { url 'https://jitpack.io' } } } catch (Throwable t) { println "[cloudapk] buildscript 加固跳过: ${t.message}" }
+            try { p.repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } } } catch (Throwable t) { println "[cloudapk] 依赖源加固跳过: ${t.message}" }
+          }
+          GRADLE_EOF
+          # ③ 网络抖动时多重试：Gradle 默认遇到 5xx 就直接禁用仓库
+          GP="$HOME/.gradle/gradle.properties"
+          mkdir -p "$HOME/.gradle"
+          grep -q 'repository.max.retries' "$GP" 2>/dev/null || cat >> "$GP" <<'PROP_EOF'
+          systemProp.org.gradle.internal.repository.max.retries=6
+          systemProp.org.gradle.internal.repository.initial.backoff=800
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=180000
+          PROP_EOF
+          echo "--- 复核：源码里是否还有阿里云镜像 ---"
+          find . -type f \( -name '*.gradle' -o -name '*.gradle.kts' \) -not -path '*/build/*' -exec grep -n 'maven\.aliyun\.com' {} + 2>/dev/null || echo "无"
+          echo "--- gradle.properties ---"
+          cat "$GP"
+
+      - name: 限制编译内存 + 加 swap（v134：工程自己写着 -Xmx8G，runner 被撑爆）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        shell: bash
+        run: |
+          set -uo pipefail
+          # 步骤 shell 是 bash -e：swap 相关命令在没有 sudo/没有权限时会失败，必须整段关掉 -e
+          set +e
+          echo "OPERIT_STEP=限制编译内存" >> "$GITHUB_ENV"
+          # v137：先把 runner 规格打出来。GitHub 的托管 runner 规格由仓库可见性决定：
+          #   公开仓库 → 4 vCPU / 16 GB，Actions 分钟数免费
+          #   私有仓库 → 2 vCPU / 7 GB（实测 7.7 GB 总内存），分钟数按 2 倍计费
+          # Operit2 这类 Flutter + Rust + BoringSSL + V8 的工程在 7.7 GB 上反复被 OOM 杀掉，
+          # 换公开仓库是最省事的一招，所以这里直接提示。
+          MEM_TOTAL_GB=$(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
+          echo "runner 规格：$(nproc 2>/dev/null || echo ?) vCPU / ${MEM_TOTAL_GB} GB 内存"
+          # v137：并发档位跟着 runner 内存走 —— 公开仓库的 4 vCPU / 16 GB 没必要挤成单进程（慢一倍），
+          # 而 2 vCPU / 7.7 GB 的私有仓库必须单进程才活得下来。默认（env 里）按小机器写。
+          if [ "${MEM_TOTAL_GB:-0}" -ge 10 ]; then
+            echo "内存充足：CARGO_BUILD_JOBS=4、CMake 并行 4、Gradle 堆 4g"
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+            echo "CMAKE_BUILD_PARALLEL_LEVEL=4" >> "$GITHUB_ENV"
+            JVM_HEAP=4g; META_HEAP=1g; KD_HEAP=1536m; W_MAX=4
+          else
+            echo "::warning::当前 runner 只有 ${MEM_TOTAL_GB} GB 内存（私有仓库规格）。这类 Flutter+Rust 工程峰值常超 10 GB，容易在编译中途被 SIGTERM 杀掉；把仓库设为 Public 可换到 4 vCPU / 16 GB 且分钟数免费。本次按单进程编译（会更慢但更省内存）。"
+            echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
+            echo "CMAKE_BUILD_PARALLEL_LEVEL=1" >> "$GITHUB_ENV"
+            JVM_HEAP=2560m; META_HEAP=640m; KD_HEAP=768m; W_MAX=1
+          fi
+          # 2026-12-25 run 51863478565：v132 的心跳一路打到第 26 分钟，数据说明一切 ——
+          # 磁盘还剩 9 GB 没动，可用内存从 6 GB 一路掉到 0 GB，然后 runner 被 SIGTERM。
+          # 元凶是工程自带的 apps/flutter/app/android/gradle.properties：
+          #   org.gradle.jvmargs=-Xmx8G -XX:MaxMetaspaceSize=4G
+          # 在 7~16 GB 的 runner 上等于允许 Gradle 独占 12 GB，再加上 cargo/dart 必然 OOM。
+          echo "--- 改动前的 gradle.properties ---"
+          GPF=$(find . -name 'gradle.properties' -not -path '*/build/*' -not -path './.git/*' 2>/dev/null || true)
+          for f in $GPF; do
+            if grep -q 'org.gradle.jvmargs' "$f"; then
+              echo "[$f]"; grep -E 'jvmargs|Metaspace' "$f"
+              sed -i -E "/^org\.gradle\.jvmargs=/ s/-Xmx[0-9]+[GgMm]/-Xmx${JVM_HEAP}/g; /^org\.gradle\.jvmargs=/ s/-XX:MaxMetaspaceSize=[0-9]+[GgMm]/-XX:MaxMetaspaceSize=${META_HEAP}/g" "$f"
+              grep -q '^org\.gradle\.workers\.max' "$f" \
+                && sed -i -E "s/^org\.gradle\.workers\.max=.*/org.gradle.workers.max=${W_MAX}/" "$f" \
+                || echo "org.gradle.workers.max=${W_MAX}" >> "$f"
+              grep -q '^org\.gradle\.parallel' "$f" \
+                && sed -i -E 's/^org\.gradle\.parallel=.*/org.gradle.parallel=false/' "$f" \
+                || echo 'org.gradle.parallel=false' >> "$f"
+              grep -q '^kotlin\.daemon\.jvmargs' "$f" \
+                && sed -i -E "s/^kotlin\.daemon\.jvmargs=.*/kotlin.daemon.jvmargs=-Xmx${KD_HEAP}/" "$f" \
+                || echo "kotlin.daemon.jvmargs=-Xmx${KD_HEAP}" >> "$f"
+              echo "--- 改动后 ---"; grep -E 'jvmargs|workers.max|parallel|kotlin.daemon' "$f"
+            fi
+          done
+          # swap：runner 默认没有交换空间，内存一满就整机被杀。交换文件能把「被杀」变成「变慢」。
+          # v137：6 → 8 GB。12-26 那次 run 到第 37 分钟时 swap 已用满 2 GB、可用内存 0，随后整机被 SIGTERM；
+          #       磁盘门槛同步抬到 14 GB（swapfile 自己占磁盘，构建末期还要留 6 GB 给 Rust target）。
+          AVAIL=$(df -Pm / 2>/dev/null | awk 'NR==2 {print int($4/1024)}' || echo 0)
+          if [ "${AVAIL:-0}" -lt 14 ]; then
+            echo "磁盘只剩 ${AVAIL:-?} GB，跳过 swap（swapfile 自己也要占磁盘，别再挤）"
+          elif [ ! -e /swapfile ]; then
+            ( sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=none ) 2>/dev/null
+            sudo chmod 600 /swapfile 2>/dev/null
+            sudo mkswap /swapfile >/dev/null 2>&1
+            sudo swapon /swapfile 2>/dev/null || echo "::warning::swap 启用失败，继续无 swap 构建"
+          fi
+          # v137：即使 swap 已存在（同一 runner 复用）也确认它至少 8 GB
+          SWAP_MB=$(awk '/SwapTotal/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+          echo "swap 总量：${SWAP_MB:-0} MB"
+          swapon --show 2>/dev/null || true
+          free -h 2>/dev/null || true
+          nproc 2>/dev/null || true
+
+      - name: Flutter 打包 APK（官方脚本优先，flutter build 兜底）
+        id: build_apk_flutter
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          # v115：打包步骤也写 OPERIT_STEP，否则硬失败时兜底会把责任算到上一个写标记的步骤头上
+          echo "OPERIT_STEP=Flutter 打包 APK" >> "$GITHUB_ENV"
+          echo "打包前磁盘："; df -h / | tail -1
+          echo "CMAKE=${CMAKE:-<未设置>}"
+          if [ -n "${CMAKE:-}" ] && [ ! -x "$CMAKE" ]; then
+            echo "::warning::CMAKE 指向不存在的路径（$CMAKE），改用系统 cmake"
+            if command -v cmake > /dev/null 2>&1; then
+              export CMAKE="$(command -v cmake)"
+              echo "CMAKE=$CMAKE" >> "$GITHUB_ENV"
+            fi
+          fi
+          export RUSTFLAGS="${RUSTFLAGS:--Awarnings}"
+          DIR="${{ steps.detect_env.outputs.flutter_dir }}"
+          # v125：cargo / BoringSSL / Gradle 编译阶段会连续十几分钟不吐一行日志，很容易被当成卡死
+          # 而手动取消（12-25 两次 run 都是在静默 15 分钟后收到 143）。这里起一个后台心跳，
+          # 每 60 秒打一行「已运行 N 分钟 · 编译进程 47 个 · 31 rustc 9 clang 4 ninja」，日志里能直接看出在跑。
+          HB_START=$(date +%s)
+          # v135：runner 被杀时 GitHub 会直接 404（12-26 run 51899233985 跑完 25/43 步后日志全丢），
+          # 心跳只写 stdout 等于白写。这里每 2 分钟把「心跳 + 构建日志尾部」用 git plumbing 推到
+          # 独立分支 cloudapk-heartbeat —— 全程不碰 index / HEAD / 工作区，构建脚本不会被打扰。
+          hb_push() {
+            (
+              cd "${GITHUB_WORKSPACE:-.}" 2>/dev/null || exit 0
+              [ -d .git ] || exit 0
+              export GIT_AUTHOR_NAME=cloudapk GIT_AUTHOR_EMAIL=cloudapk@local
+              export GIT_COMMITTER_NAME=cloudapk GIT_COMMITTER_EMAIL=cloudapk@local
+              {
+                echo "task=${BUSINESS_TASK_ID:-?} run=${GITHUB_RUN_ID:-?} at=$(date -u +%FT%TZ)"
+                echo "=== heartbeat ==="
+                tail -n 40 /tmp/heartbeat.log 2>/dev/null
+                echo "=== build tail ==="
+                tail -n 12 build-apk-full.log 2>/dev/null
+                echo "=== disk ==="
+                df -Pm / 2>/dev/null | tail -1
+              } > /tmp/hb_payload.txt 2>/dev/null || exit 0
+              B=$(git hash-object -w /tmp/hb_payload.txt 2>/dev/null) || exit 0
+              T=$(printf '100644 blob %s\tcloudapk-heartbeat.log\n' "$B" | git mktree 2>/dev/null) || exit 0
+              C=$(git commit-tree "$T" -m "cloudapk heartbeat $(date -u +%FT%TZ)" 2>/dev/null) || exit 0
+              git push -q -f origin "$C:refs/heads/cloudapk-heartbeat" 2>/dev/null \
+                || echo "[heartbeat] 推送到 cloudapk-heartbeat 分支失败（权限/网络，可忽略）"
+            ) || true
+          }
+          heartbeat_loop() {
+            # v132：步骤 shell 是 `bash -e` + 我们开了 pipefail，循环里任何一次 grep 无匹配(exit 1)
+            # 或 head 提前关闭管道(SIGPIPE 141) 都会把整个后台子 shell 带走——这就是 12-25 那几次
+            # 心跳只打了 1~8 行就消失的真正原因（不是被外部信号杀）。这里显式关掉 -e。
+            set +e
+            local start=$1
+            while true; do
+              sleep 60
+              local m=$(( ( $(date +%s) - start ) / 60 ))
+              local hits top
+              hits=$(timeout 10 ps -eo comm= 2>/dev/null | grep -Eic '^(rustc|clang|cc1plus|cc1|ld\.lld|java|ninja|cmake|dart|flutter)' || true)
+              top=$(timeout 10 ps -eo comm= 2>/dev/null | grep -E '^(rustc|clang|cc1plus|cc1|ld\.lld|java|ninja|cmake|dart|flutter)' | sort | uniq -c | sort -rn | head -3 | tr -s ' ' | tr '\n' ' ' || true)
+              local disk mem swap memtop
+              disk=$(df -Pm / 2>/dev/null | awk 'NR==2 {print int($4/1024)}' || true)
+              # v132：内存也要盯着——五次终止全部发生在「最后一行输出 → 静默 10~17 分钟 → SIGTERM」，
+              # 而静默期正是 Rust/BoringSSL 编译最吃内存的时候。没有数据就只能继续猜。
+              mem=$(awk '/MemAvailable/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || true)
+              swap=$(awk '/SwapTotal/{t=$2} /SwapFree/{f=$2} END{if (t>0) printf "%d", (t-f)/1048576; else print 0}' /proc/meminfo 2>/dev/null || true)
+              # v136：直接列出吃内存前三名，下次不用再猜是谁把 7.7 GB 撑爆
+              memtop=$(ps -eo rss=,comm= --sort=-rss 2>/dev/null | head -3 | awk '{printf "%s %.1fG ", $2, $1/1048576}' || true)
+              local line="[heartbeat] 已运行 ${m} 分钟 · 编译进程 ${hits:-0} 个 · 磁盘剩余 ${disk:-?} GB · 可用内存 ${mem:-?} GB · swap ${swap:-0} GB${memtop:+ · top: ${memtop}}${top:+ · ${top}}"
+              # v128：同时落一份到文件——12-25 那次心跳在第 7 分钟后就不再出现在日志里
+              # （循环被外部信号带走或 stdout 被堵），文件里留底便于判断构建当时是否还活着。
+              echo "$line" >> /tmp/heartbeat.log 2>/dev/null || true
+              echo "$line"
+              # v137：内存濒危告警。可用内存掉到 400 MB 以下就意味着下一步是整机 SIGTERM
+              # （12-26 run 51915585952 就是这样：mem 0 GB + swap 2 GB → 37 分钟后被杀）。
+              # 只喊一次，避免刷屏。
+              if [ "${mem:-999}" -lt 400 ] 2>/dev/null && [ ! -e /tmp/oom_warned ]; then
+                touch /tmp/oom_warned 2>/dev/null || true
+                echo "::warning::可用内存只剩 ${mem:-?} GB（swap 已用 ${swap:-0} GB），已到 OOM 边缘；若随后出现 exit 143，是内存耗尽被系统杀掉，不是代码错误。"
+              fi
+              # 第 1 分钟先推一次（验证通道通），之后每 2 分钟一次
+              if [ "$m" = "1" ] || [ $(( m % 2 )) -eq 0 ]; then hb_push; fi
+            done
+          }
+          heartbeat_loop "$HB_START" &
+          HB_PID=$!
+          trap 'kill $HB_PID 2>/dev/null || true' EXIT
+          if [ -f tools/build_scripts/build_flutter_android.py ]; then
+            echo "使用仓库官方脚本 tools/build_scripts/build_flutter_android.py"
+            python3 tools/build_scripts/build_flutter_android.py 2>&1 | tee build-apk-full.log
+          else
+            echo "使用 flutter build apk 兜底"
+            ( cd "${DIR:-.}" && flutter build apk --release --split-per-abi --target-platform android-arm64 ) 2>&1 | tee build-apk-full.log
+          fi
+          kill "$HB_PID" 2>/dev/null || true
+          # v127：产物一落地就发布到 Release。12-25 那次 runner 在后面的「提取 APK」步被杀，
+          # 编译其实已经成功（Gradle 打包那步完成了），但发布步骤没跑到，产物彻底丢失。
+          # 把「提取 + 发布」塞进构建步内部，从 APK 生成到可下载的窗口压到最短。
+          mkdir -p ./output_apk 2>/dev/null || true
+          find . -name "*.apk" \( -path "*/outputs/flutter-apk/*" -o -path "*/build/outputs/apk/*" \) \
+            -exec cp {} ./output_apk/ \; 2>/dev/null || true
+          ls -la ./output_apk/ 2>/dev/null || true
+          if compgen -G "./output_apk/*.apk" > /dev/null 2>&1; then
+            echo "APK 已产出，立即发布到 Release（v127 提前发布，不等后续步骤）"
+            gh release create "build-${BUSINESS_TASK_ID}-${CURRENT_VARIANT}" --prerelease \
+              --title "APK-${BUSINESS_TASK_ID}-${CURRENT_VARIANT}" \
+              --notes "提前发布：run ${GITHUB_RUN_ID}（v127）" 2>/dev/null || true
+            gh release upload "build-${BUSINESS_TASK_ID}-${CURRENT_VARIANT}" ./output_apk/*.apk --clobber 2>&1 | tail -5 \
+              || echo "::warning::提前发布失败（不阻塞构建，后续步骤还会再发一次）"
+          else
+            echo "未找到 APK，跳过提前发布"
+          fi
+          echo "打包后磁盘："; df -h / | tail -1
+          echo "buildExitCode=$?" >> "$GITHUB_ENV"
+
+      - name: 解析 Flutter 打包错误并更新 build-result.json（v113）
+        id: parse_flutter_error
+        if: steps.detect_env.outputs.project_type == 'flutter' && always()
+        run: |
+          EXIT_CODE="${buildExitCode:-1}"
+          echo "Flutter 打包退出码: $EXIT_CODE"
+          if [ "$EXIT_CODE" = "0" ] && [ -n "$(find . -name '*.apk' -not -path './.ci-tools/*' -print -quit 2>/dev/null)" ]; then
+            echo "Flutter 打包成功，已产出 APK"
+            exit 0
+          fi
+          export BUILD_EXIT_CODE="$EXIT_CODE"
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          result_path = pathlib.Path(os.environ["OUTPUT_BUILD_RESULT"])
+          log = pathlib.Path("build-apk-full.log")
+          text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+          lines = [line.strip() for line in text.splitlines() if line.strip()]
+          # v122：CMake 的探针行（"-- Looking for shm_open in rt - not found"）会误命中 "not found"，
+          # 上次的失败摘要就变成了「Flutter 打包失败：-- Looking for shm_open in rt - not found」。
+          # 这里分层取根因：cargo panic > 编译器错误 > Gradle 任务失败 > 通用关键字，并且先滤掉 CMake 噪声。
+          noise = re.compile(r"(?i)(^-- |CMake Warning|CMake Error at .*/cmake/|Call Stack|^-- Configuring)")
+          tiers = [
+              re.compile(r"panicked at .*"),
+              re.compile(r"Unable to find \w+.*"),
+              re.compile(r"error\[E\d+\]:.*"),
+              re.compile(r"^\s*error: .*"),
+              re.compile(r"Execution failed for task .*"),
+              re.compile(r"FAILURE: .*"),
+          ]
+          reason = re.compile(
+              r"(?i)(FileNotFoundError|ModuleNotFoundError|No such file|not found|"
+              r"requires Emscripten|Unknown command|Permission denied|libclang)"
+          )
+          hits = [line for line in lines if reason.search(line)]
+          clean = [line for line in lines if not noise.search(line)]
+          summary = ""
+          for tier in tiers:
+              found = [line for line in clean if tier.search(line)]
+              if found:
+                  summary = found[-1]
+                  # panic 的真正信息在下一行
+                  if "panicked at" in summary:
+                      idx = clean.index(summary)
+                      for nxt in clean[idx + 1:idx + 3]:
+                          if nxt and not nxt.startswith("note:"):
+                              summary = summary + " → " + nxt
+                              break
+                  break
+          # v133：Gradle 的依赖下载失败（镜像 5xx / 仓库被禁用）优先于一切 ——
+          # 这类失败跟代码无关，摘要里写清「哪个源返回了什么码」，别让人去翻 700 行日志。
+          net_get = next((l for l in clean if re.search(r"Could not GET .*status code \d+", l)), "")
+          net_dis = next((l for l in clean if "is disabled due to earlier error" in l), "")
+          if net_get or net_dis:
+              art = next((l.lstrip("> ").rstrip(".") for l in clean if l.lstrip("> ").startswith("Could not resolve ")), "")
+              code = re.search(r"status code (\d+)", net_get)
+              host = ""
+              um = re.search(r"https?://([^/\s']+)", net_get)
+              if um:
+                  host = um.group(1)
+              parts = ["依赖下载失败"]
+              if art:
+                  parts.append(art)
+              if host and code:
+                  parts.append(host + " 返回 HTTP " + code.group(1))
+              elif host:
+                  parts.append(host + " 不可达")
+              summary = "；".join(parts) + " ｜ 与代码无关：镜像/网络抽风，重跑通常即可（v133 起会先剥离阿里云镜像）"
+          if not summary:
+              roots = [line for line in clean if reason.search(line)]
+              summary = roots[-1] if roots else (hits[-1] if hits else (lines[-1] if lines else "构建无日志输出"))
+          # v137：把「runner 被 OOM 杀掉」从「代码错误」里摘出来。识别依据有两条硬证据：
+          #   ① GitHub 在 runner 被杀时写 "shutdown signal" / exit code 143；
+          #   ② v136 心跳把可用内存写进日志，出现「可用内存 0 GB」就是内存归零后才死的。
+          # 这类失败跟源码无关，重跑同样的代码必然再挂 —— 必须换成更大的 runner（公开仓库 4 vCPU/16 GB）。
+          oom = ("shutdown signal" in text) or ("exit code 143" in text) or \
+                any("可用内存 0 GB" in l for l in lines)
+          # v137：超时被杀和 OOM 要分开说 —— 一个是「慢」，一个是「小」，处置完全不同。
+          timed_out = "exceeded the maximum execution time" in text
+          if timed_out and "依赖下载失败" not in summary:
+              summary = ("构建超时被杀（timeout-minutes 350）｜ 私有仓库 runner 只有 2 核，"
+                         "Flutter+Rust 全量编译跑不完；把构建仓库改成 Public 可用 4 vCPU / 16 GB")
+          elif oom and "依赖下载失败" not in summary:
+              summary = ("runner 内存耗尽被系统杀掉（私有仓库 runner 只有 2 vCPU / 约 7.7 GB，"
+                         "swap 也被吃满）｜ 与代码无关：把构建仓库改成 Public 可用 4 vCPU / 16 GB 且分钟数免费；"
+                         "或用 v137 起的低并发配置重跑")
+          summary = summary[:400]
+          try:
+              data = json.loads(result_path.read_text(encoding="utf-8"))
+          except Exception:
+              data = {
+                  "task_id": os.environ.get("BUSINESS_TASK_ID", ""),
+                  "businessTaskId": os.environ.get("BUSINESS_TASK_ID", ""),
+                  "variant": os.environ.get("CURRENT_VARIANT", "release"),
+              }
+          data["status"] = "failed"
+          data["errorCount"] = max(1, len(hits))
+          data["errorSummary"] = "Flutter 打包失败（退出码 " + os.environ.get("BUILD_EXIT_CODE", "?") + "）：" + summary
+          result_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          print("::error::" + data["errorSummary"])
+          PY
+          exit 1
+
+      - name: 静态代码校验 compile + lint (--continue)
+        if: steps.detect_env.outputs.project_type != 'flutter'
+        id: static_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          ./gradlew "compile${VARIANT_CAP}Sources" "lint${VARIANT_CAP}" --continue 2>&1 | tee static-check-full.log
+          echo "staticExitCode=$?" >> "$GITHUB_ENV"
+
+      - name: 解析静态校验错误并更新 build-result.json
+        id: parse_static_error
+        if: steps.detect_env.outputs.project_type != 'flutter' && always()
+        run: |
+          ERROR_COUNT=0
+          STATIC_EXIT="${staticExitCode:-0}"
+          # 真实 Kotlin 编译器错误（代码问题才会触发）
+          REAL_ERRORS=$(grep -cE "^e: file:" static-check-full.log 2>/dev/null || true)
+          # Android Lint 工具自身崩溃（非代码问题，典型：AGP 与 compileSdk 不兼容导致 IncompatibleClassChangeError）
+          LINT_CRASH=$(grep -c "Unexpected failure during lint analysis" static-check-full.log 2>/dev/null || true)
+          if [ "$STATIC_EXIT" != "0" ] || { [ -f static-check-full.log ] && grep -qE "BUILD FAILED|(^|[[:space:]])error:" static-check-full.log; }; then
+            if [ "$LINT_CRASH" -gt 0 ] && [ "$REAL_ERRORS" -eq 0 ]; then
+              # 仅 Lint 工具崩溃，APK 已编译成功，不视为代码错误
+              echo "检测到 Android Lint 工具内部崩溃（非代码问题，如 AGP 与 compileSdk 不兼容），跳过失败判定"
+              ERROR_COUNT=0
+            else
+              ERROR_COUNT=$(grep -cE "^e: file:|(^|[[:space:]])error:" static-check-full.log 2>/dev/null || true)
+              [ "$ERROR_COUNT" -gt 0 ] || ERROR_COUNT=1
+              export ERROR_COUNT
+              export ERROR_SUMMARY="静态校验发现 ${ERROR_COUNT} 条代码错误"
+              python3 - <<'PY'
+          import json, os
+          path = os.environ["OUTPUT_BUILD_RESULT"]
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          data.update(
+              status="failed",
+              errorCount=int(os.environ.get("ERROR_COUNT", "0")),
+              errorSummary=os.environ.get("ERROR_SUMMARY", "静态校验失败"),
+          )
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+            fi
+          fi
+          echo "staticErrorCount=$ERROR_COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Gradle 打包 APK (--continue)
+        if: steps.detect_env.outputs.project_type != 'flutter'
+        id: build_apk
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          ./gradlew "assemble${VARIANT_CAP}" --continue 2>&1 | tee build-apk-full.log
+          echo "buildExitCode=$?" >> "$GITHUB_ENV"
+
+      - name: 解析打包阶段错误并更新 build-result.json
+        id: parse_build_error
+        if: always()
+        run: |
+          HAS_STATIC_ERR="${{ steps.parse_static_error.outputs.staticErrorCount }}"
+          HAS_STATIC_ERR="${HAS_STATIC_ERR:-0}"
+          BUILD_EXIT="${buildExitCode:-0}"
+          if [ "$HAS_STATIC_ERR" = "0" ] && { [ "$BUILD_EXIT" != "0" ] || { [ -f build-apk-full.log ] && grep -qE "BUILD FAILED|FAILURE:" build-apk-full.log; }; }; then
+            python3 - <<'PY'
+          import json, os
+          path = os.environ["OUTPUT_BUILD_RESULT"]
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          # v120：已有根因（Flutter 解析步骤写出的「failed to execute command…」）不再被这句覆盖
+          data.update(status="failed", errorCount=-1)
+          if not data.get("errorSummary"):
+              data["errorSummary"] = "APK 打包构建失败"
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+          fi
+
+      # v110：流水线中途硬失败（前面有步骤以非 continue-on-error 方式挂掉）时，
+      # 「解析错误」那几步根本不会执行，build-result.json 会停在初始化时的 status=success。
+      # 这一步把它改成 failed + finalized，App 才不会把失败当成功、再去下空制品。
+      - name: 兜底记录硬失败结果（v110）
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os
+          path = os.environ["OUTPUT_BUILD_RESULT"]
+          try:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception:
+              data = {
+                  "task_id": os.environ.get("BUSINESS_TASK_ID", ""),
+                  "businessTaskId": os.environ.get("BUSINESS_TASK_ID", ""),
+                  "variant": os.environ.get("CURRENT_VARIANT", "release"),
+                  "errorCount": 0,
+              }
+          step = os.environ.get("OPERIT_STEP", "未知步骤")
+          existing = str(data.get("errorSummary") or "").strip()
+          tail = ""
+          try:
+              with open("build-apk-full.log", "r", encoding="utf-8", errors="replace") as f:
+                  lines = [line.strip() for line in f.read().splitlines() if line.strip()]
+              if lines:
+                  tail = " ｜ 日志末尾：" + " / ".join(lines[-2:])[:300]
+          except Exception:
+              pass
+          data["status"] = "failed"
+          data["finalized"] = True
+          data["errorCount"] = max(int(data.get("errorCount") or 0), 1)
+          # v115：解析步骤已经写出具体根因时保留它——此前这里无条件覆盖，
+          # 把「TypeScript compiler not found」这类真正有用的信息换成了「失败步骤：X」。
+          if existing:
+              data["errorSummary"] = (existing if step in existing else existing + " ｜ 失败步骤：" + step)[:900]
+          else:
+              data["errorSummary"] = f"失败步骤：{step}（详见 run 日志标红那一步）" + tail
+          data["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          print("已写入兜底失败结果：", data["errorSummary"])
+          PY
+
+      - name: 合并构建日志（精简版）
+        if: always()
+        run: |
+          {
+            echo "===== 静态校验日志（末尾 200K）====="
+            [ -f static-check-full.log ] && tail -c 200000 static-check-full.log || echo "(no static log)"
+            echo ""
+            echo "===== 打包日志（末尾 200K）====="
+            [ -f build-apk-full.log ] && tail -c 200000 build-apk-full.log || echo "(no build log)"
+          } > "full-build-${CURRENT_VARIANT}.log"
+          echo "合并日志大小: $(wc -c < "full-build-${CURRENT_VARIANT}.log") bytes"
+
+      - name: 提取 APK 到顶层 output_apk
+        if: always()
+        run: |
+          mkdir -p ./output_apk 2>/dev/null || true
+          find . -name "*.apk" -path "*/build/outputs/apk/*" -exec cp {} ./output_apk/ \; 2>/dev/null || true
+          # v108：Flutter 的产物在 build/app/outputs/flutter-apk/，路径里没有 /build/outputs/apk/
+          find . -name "*.apk" -path "*/outputs/flutter-apk/*" -exec cp {} ./output_apk/ \; 2>/dev/null || true
+          ls -la ./output_apk/ 2>/dev/null || echo "无 APK 产物"
+
+      # v82 新增：APK 发到 Release 资产——不占 Actions 500MB 配额（配额只卡 artifacts/caches/logs）。
+      # 这是不受配额影响的交付通道：即使 upload-artifact 撞配额失败，APK 也能从 Release 拿到。
+      # tag 带任务 ID 保证每次构建独立；continue-on-error 保证发布失败不阻塞主流程。
+      - name: APK 发到 Release 资产（v82 不占配额通道）
+        if: always()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ env.BUSINESS_TASK_ID }}-${{ env.CURRENT_VARIANT }}
+          name: APK-${{ env.BUSINESS_TASK_ID }}-${{ env.CURRENT_VARIANT }}
+          prerelease: true
+          files: ./output_apk/*.apk
+          body: |
+            编译产物（不占 Actions 配额通道 v82）
+            - 任务: ${{ env.BUSINESS_TASK_ID }}
+            - 变体: ${{ env.CURRENT_VARIANT }}
+            - run: ${{ github.run_id }}
+
+      - name: 上传诊断制品
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-art-${{ env.BUSINESS_TASK_ID }}-${{ env.CURRENT_VARIANT }}
+          if-no-files-found: ignore
+          # v80：产物 24 小时后自动过期，从根上杜绝"几十个版本产物堆积占满 500MB 配额"。
+          # 默认值是 90 天——这正是本 bug 的元凶（编译成功但传不上去）。
+          retention-days: 1
+          # v80：同名 artifact 重传时覆盖而非报错（配合上面的清理步骤双保险）
+          overwrite: true
+          path: |
+            ${{ env.OUTPUT_BUILD_RESULT }}
+            full-build-${{ env.CURRENT_VARIANT }}.log
+            ./output_apk/*.apk
+
+      - name: 设置最终工作流结果
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          path = os.environ["OUTPUT_BUILD_RESULT"]
+          try:
+              with open(path, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except Exception as exc:
+              print(f"build-result.json 无法读取: {exc}")
+              sys.exit(1)
+          # v110：走到这里说明整条流水线跑完了，打上定稿标记——App 只认带此标记的结果，
+          # 中途硬失败（Flutter 准备步骤 exit 1）留下的 success 默认值不会再被当成成功。
+          data["finalized"] = True
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          status = str(data.get("status", "failed")).lower()
+          print(f"最终构建状态: {status}")
+          if status != "success":
+              print(data.get("errorSummary", "构建失败"))
+              sys.exit(1)
+          PY
