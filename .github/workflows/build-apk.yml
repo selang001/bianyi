@@ -866,6 +866,74 @@ jobs:
           echo "--- gradle.properties ---"
           cat "$GP"
 
+      - name: 预取 MDK SDK（fvp 插件，sourceforge 直链 + 多镜像重试）（v139）
+        if: steps.detect_env.outputs.project_type == 'flutter'
+        shell: bash
+        run: |
+          set +e
+          # 2026-12-26 run 51950120811：Rust 编完（12m46s），Gradle 走到 :fvp:configureCMakeRelWithDebInfo 时挂掉：
+          #   CMake Error at apps/flutter/thirdparty/fvp/cmake/deps.cmake:79
+          #   Failed to download https://sourceforge.net/projects/mdk-sdk/files/nightly/mdk-sdk-android.7z: "HTTP response code said error"
+          # 那个地址是 sourceforge 的「文件页」，CMake 的 libcurl 跟着跳转会吃到错误响应；
+          # 直链 downloads.sourceforge.net/project/mdk-sdk/nightly/mdk-sdk-android.7z 才是真包
+          # （实测 200 + application/x-7z-compressed + 18,661,237 字节）。
+          # deps.cmake 只要看到 <fvp>/android/mdk-sdk/lib/cmake/FindMDK.cmake 就会走缓存分支、完全不联网，
+          # 所以这里在打包前把包下好解好，把 sourceforge 的可用性从关键路径上摘掉。
+          echo "OPERIT_STEP=预取 MDK SDK" >> "$GITHUB_ENV"
+          echo "FVP_DEPS_URL=https://downloads.sourceforge.net/project/mdk-sdk/nightly" >> "$GITHUB_ENV"
+          FVP_ANDROIDS=$(find . -path "*/thirdparty/fvp/android/CMakeLists.txt" -not -path "./.git/*" 2>/dev/null || true)
+          if [ -z "$FVP_ANDROIDS" ]; then
+            echo "工程里没有 fvp 插件，跳过"
+            exit 0
+          fi
+          for cm in $FVP_ANDROIDS; do
+            d=$(dirname "$cm")
+            if [ -f "$d/mdk-sdk/lib/cmake/FindMDK.cmake" ]; then
+              echo "[$d] 已有 mdk-sdk，跳过下载"
+              continue
+            fi
+            pkg="$d/mdk-sdk-android.7z"
+            ok=0
+            for u in \
+              "https://downloads.sourceforge.net/project/mdk-sdk/nightly/mdk-sdk-android.7z" \
+              "https://master.dl.sourceforge.net/project/mdk-sdk/nightly/mdk-sdk-android.7z" \
+              "https://cfhcable.dl.sourceforge.net/project/mdk-sdk/nightly/mdk-sdk-android.7z" \
+              "https://netcologne.dl.sourceforge.net/project/mdk-sdk/nightly/mdk-sdk-android.7z" \
+              "https://sourceforge.net/projects/mdk-sdk/files/nightly/mdk-sdk-android.7z/download" ; do
+              echo "[$d] 尝试 $u"
+              if curl -fL --retry 2 --retry-delay 3 --connect-timeout 20 -m 900 -o "$pkg" "$u" && [ -s "$pkg" ]; then
+                ok=1
+                break
+              fi
+              rm -f "$pkg"
+            done
+            if [ "$ok" != "1" ]; then
+              echo "::warning::mdk-sdk-android.7z 所有镜像都没下动，留给 CMake 自己再试一次（大概率还是这个错）"
+              continue
+            fi
+            SIZE=$(wc -c < "$pkg" | tr -d ' ')
+            SHA=$(sha256sum "$pkg" | awk '{print $1}')
+            echo "[$d] 下载完成：$SIZE 字节，sha256=$SHA"
+            EX="$d/.fvp-mdk-extract"
+            rm -rf "$EX"; mkdir -p "$EX"
+            if command -v 7z > /dev/null 2>&1; then
+              7z x -y -o"$EX" "$pkg" > /dev/null 2>&1 || true
+            fi
+            if [ ! -f "$EX/mdk-sdk/lib/cmake/FindMDK.cmake" ]; then
+              # cmake -E tar 自带 7z 支持，runner 上一定有 cmake，不用额外装 p7zip
+              ( cd "$EX" && cmake -E tar xf "$pkg" ) > /dev/null 2>&1 || true
+            fi
+            if [ -f "$EX/mdk-sdk/lib/cmake/FindMDK.cmake" ]; then
+              echo "$SHA" > "$EX/mdk-sdk/.fvp-deps.sha256"
+              rm -rf "$d/mdk-sdk"
+              mv "$EX/mdk-sdk" "$d/mdk-sdk"
+              echo "[$d] mdk-sdk 已就位（deps.cmake 走缓存分支，不再联网）"
+            else
+              echo "::warning::[$d] 解压后没找到 mdk-sdk/lib/cmake/FindMDK.cmake，包结构可能变了；已保留下载文件供排查"
+            fi
+            rm -rf "$EX"
+          done
+
       - name: 限制编译内存 + 加 swap（v134：工程自己写着 -Xmx8G，runner 被撑爆）
         if: steps.detect_env.outputs.project_type == 'flutter'
         shell: bash
@@ -1090,7 +1158,21 @@ jobs:
           hits = [line for line in lines if reason.search(line)]
           clean = [line for line in lines if not noise.search(line)]
           summary = ""
-          for tier in tiers:
+          # v139：CMake 配置失败要取「第一处 CMake Error at ...」+ 紧接的那行原因。
+          # 12-26 run 51950120811 的摘要被日志末尾 flutter 工具那句
+          # "error: Command failed with exit code 1" 抢走了，真正的根因
+          #（deps.cmake:79 Failed to download mdk-sdk-android.7z）反而没显示出来。
+          # 注意：noise 会把 "CMake Error at .../cmake/..." 也滤掉（路径里带 /cmake/），
+          # 所以这里用未过滤的 lines，只排除 CMake 自身模块（/Modules/）与 CMakeFiles 的噪声。
+          cmake_err = next((l for l in lines
+                            if "CMake Error at" in l
+                            and "/Modules/" not in l and "CMakeFiles" not in l), "")
+          if cmake_err:
+              idx = lines.index(cmake_err)
+              nxt = next((n for n in lines[idx + 1:idx + 3]
+                          if n and not n.startswith("Call Stack")), "")
+              summary = (cmake_err + " → " + nxt) if nxt else cmake_err
+          for tier in ([] if summary else tiers):
               found = [line for line in clean if tier.search(line)]
               if found:
                   summary = found[-1]
