@@ -323,13 +323,22 @@ jobs:
               m = re.search(pattern, text, re.I)
               return m.group(1) if m else default
 
+          # v140：Java 版本要取所有模块里的「最高要求」，不能取第一个命中的。
+          # 12-26 run 51962897465：:embeddedShizuku（tools/apps/builtin/android-shizuku）
+          # 写的是 sourceCompatibility = JavaVersion.VERSION_21，而 app 模块是 17；
+          # 原来的 pick 只认第一处命中 → 装了 JDK 17 → javac 报 "invalid source release: 21"。
+          def pick_max(pattern, default, lo=8, hi=21):
+              vals = [int(v) for v in re.findall(pattern, text, re.I) if v.isdigit()]
+              vals = [v for v in vals if lo <= v <= hi]
+              return str(max(vals)) if vals else default
+
           compile_sdk = pick(r'compileSdk(?:Version)?\s*(?:=|\s)\s*["\']?(\d+)', '')
           if not compile_sdk:
               compile_sdk = '36' if project_type == 'flutter' else '35'
           build_tools = pick(r'buildToolsVersion\s*(?:=|\s)\s*["\']([^"\']+)', '')
           # v108：只认字面量版本号；写成 flutter.ndkVersion 之类的表达式时留空，由 Flutter 分支事后补装
           ndk = pick(r'ndkVersion\s*(?:=|\s)\s*["\']([0-9][0-9.]*)["\']', '')
-          jvm = pick(r'(?:jvmTarget|JavaVersion\.VERSION_)\s*(?:=|\s)*["\']?(\d+)', '17')
+          jvm = pick_max(r'(?:jvmTarget|JavaVersion\.VERSION_)\s*(?:=|\s)*["\']?(\d+)', '17')
 
           wrappers = sorted(
               (p for p in root.rglob('gradle-wrapper.properties') if usable(p, 9)),
