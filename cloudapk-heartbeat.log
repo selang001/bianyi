@@ -1,0 +1,45 @@
+task=task_11cef7b082b4457c run=52026804906 at=2026-12-27T00:19:26Z
+=== heartbeat ===
+[heartbeat] 已运行 1 分钟 · 编译进程 0 个 · 磁盘剩余 97 GB · 可用内存 12 GB · swap 0 GB · top: esbuild 0.4G MainThread 0.3G MainThread 0.2G 
+[heartbeat] 已运行 2 分钟 · 编译进程 4 个 · 磁盘剩余 96 GB · 可用内存 13 GB · swap 0 GB · top: rustc 0.3G rustc 0.2G rustc 0.2G  ·  3 rustc  1 cc1 
+[heartbeat] 已运行 3 分钟 · 编译进程 2 个 · 磁盘剩余 94 GB · 可用内存 14 GB · swap 0 GB · top: dart:flutter_to 0.2G Runner.Worker 0.2G provjobd3062624 0.1G  ·  1 dart:main.dart-  1 dart:flutter_to 
+[heartbeat] 已运行 4 分钟 · 编译进程 3 个 · 磁盘剩余 93 GB · 可用内存 13 GB · swap 0 GB · top: rustc 0.9G rustc 0.3G Runner.Worker 0.2G  ·  3 rustc 
+[heartbeat] 已运行 5 分钟 · 编译进程 0 个 · 磁盘剩余 93 GB · 可用内存 14 GB · swap 0 GB · top: Runner.Worker 0.2G cargo 0.1G provjobd3062624 0.1G 
+[heartbeat] 已运行 6 分钟 · 编译进程 3 个 · 磁盘剩余 92 GB · 可用内存 13 GB · swap 0 GB · top: java 1.0G java 0.3G Runner.Worker 0.2G  ·  2 java  1 dart:flutter_to 
+[heartbeat] 已运行 7 分钟 · 编译进程 4 个 · 磁盘剩余 91 GB · 可用内存 11 GB · swap 0 GB · top: java 1.8G java 0.7G java 0.3G  ·  3 java  1 dart:flutter_to 
+[heartbeat] 已运行 8 分钟 · 编译进程 4 个 · 磁盘剩余 88 GB · 可用内存 11 GB · swap 0 GB · top: java 2.4G java 0.7G java 0.3G  ·  3 java  1 dart:flutter_to 
+[heartbeat] 已运行 9 分钟 · 编译进程 4 个 · 磁盘剩余 85 GB · 可用内存 10 GB · swap 0 GB · top: java 2.6G java 0.7G java 0.3G  ·  3 java  1 dart:flutter_to 
+[heartbeat] 已运行 10 分钟 · 编译进程 9 个 · 磁盘剩余 84 GB · 可用内存 9 GB · swap 0 GB · top: java 3.0G java 0.7G java 0.6G  ·  4 rustc  4 java  1 dart:flutter_to 
+[heartbeat] 已运行 11 分钟 · 编译进程 9 个 · 磁盘剩余 83 GB · 可用内存 9 GB · swap 0 GB · top: java 3.0G java 0.7G java 0.6G  ·  4 rustc  4 java  1 dart:flutter_to 
+[heartbeat] 已运行 12 分钟 · 编译进程 9 个 · 磁盘剩余 83 GB · 可用内存 7 GB · swap 0 GB · top: java 3.0G rustc 1.7G rustc 1.0G  ·  4 java  3 rustc  1 dart:flutter_to 
+[heartbeat] 已运行 13 分钟 · 编译进程 14 个 · 磁盘剩余 83 GB · 可用内存 8 GB · swap 0 GB · top: java 3.0G rustc 1.7G java 0.7G  ·  4 java  2 rustc  2 clang 
+[heartbeat] 已运行 14 分钟 · 编译进程 14 个 · 磁盘剩余 81 GB · 可用内存 7 GB · swap 1 GB · top: rustc 2.5G java 2.3G rustc 0.9G  ·  4 java  4 clang++  3 rustc 
+[heartbeat] 已运行 15 分钟 · 编译进程 12 个 · 磁盘剩余 81 GB · 可用内存 8 GB · swap 1 GB · top: rustc 2.6G java 2.0G rustc 0.9G  ·  4 java  3 rustc  3 cmake 
+[heartbeat] 已运行 16 分钟 · 编译进程 14 个 · 磁盘剩余 80 GB · 可用内存 7 GB · swap 2 GB · top: rustc 2.8G rustc 1.9G rustc 1.1G  ·  4 java  4 clang++  3 rustc 
+[heartbeat] 已运行 17 分钟 · 编译进程 14 个 · 磁盘剩余 80 GB · 可用内存 6 GB · swap 2 GB · top: rustc 3.1G rustc 2.4G java 1.0G  ·  4 java  4 clang++  3 rustc 
+[heartbeat] 已运行 18 分钟 · 编译进程 13 个 · 磁盘剩余 80 GB · 可用内存 8 GB · swap 2 GB · top: rustc 4.1G java 1.1G rustc 0.6G  ·  4 java  4 clang++  2 rustc 
+[heartbeat] 已运行 19 分钟 · 编译进程 11 个 · 磁盘剩余 80 GB · 可用内存 12 GB · swap 2 GB · top: java 1.1G java 0.5G clang++ 0.2G  ·  4 java  4 clang++  1 ninja 
+[heartbeat] 已运行 20 分钟 · 编译进程 11 个 · 磁盘剩余 80 GB · 可用内存 12 GB · swap 2 GB · top: java 1.1G java 0.5G cargo 0.2G  ·  4 java  4 clang++  1 ninja 
+[heartbeat] 已运行 21 分钟 · 编译进程 12 个 · 磁盘剩余 80 GB · 可用内存 10 GB · swap 2 GB · top: rustc 1.5G java 1.1G java 0.5G  ·  4 java  4 clang++  1 rustc 
+[heartbeat] 已运行 22 分钟 · 编译进程 6 个 · 磁盘剩余 79 GB · 可用内存 10 GB · swap 2 GB · top: rustc 1.9G java 1.1G java 0.5G  ·  4 java  1 rustc  1 dart:flutter_to 
+[heartbeat] 已运行 23 分钟 · 编译进程 8 个 · 磁盘剩余 79 GB · 可用内存 10 GB · swap 2 GB · top: dart:frontend_s 1.5G java 1.2G java 0.5G  ·  4 java  2 dart:flutter_to  1 dart:hook.dill 
+[heartbeat] 已运行 24 分钟 · 编译进程 11 个 · 磁盘剩余 78 GB · 可用内存 11 GB · swap 2 GB · top: java 1.2G java 0.5G gen_snapshot 0.4G  ·  4 java  3 rustc  2 dart:flutter_to 
+[heartbeat] 已运行 25 分钟 · 编译进程 11 个 · 磁盘剩余 77 GB · 可用内存 11 GB · swap 2 GB · top: java 1.2G java 0.5G rustc 0.5G  ·  4 rustc  4 java  2 dart:flutter_to 
+[heartbeat] 已运行 26 分钟 · 编译进程 7 个 · 磁盘剩余 75 GB · 可用内存 11 GB · swap 2 GB · top: java 1.8G java 0.5G clang++ 0.2G  ·  4 java  1 ninja  1 dart:flutter_to 
+[heartbeat] 已运行 27 分钟 · 编译进程 5 个 · 磁盘剩余 73 GB · 可用内存 10 GB · swap 1 GB · top: java 3.0G java 1.1G provjobd3062624 0.1G  ·  4 java  1 dart:flutter_to 
+[heartbeat] 已运行 28 分钟 · 编译进程 5 个 · 磁盘剩余 72 GB · 可用内存 7 GB · swap 1 GB · top: java 5.4G java 1.2G provjobd3062624 0.1G  ·  4 java  1 dart:flutter_to 
+=== build tail ===
+SKIP-PACK: /home/runner/work/bianyi/bianyi/plugins/packages/external/voice_call
+SKIP-PACK: /home/runner/work/bianyi/bianyi/plugins/packages/external/worldbook
+COPY: /home/runner/work/bianyi/bianyi/plugins/.out/external/zhipu_search.js -> /home/runner/work/bianyi/bianyi/core/crates/runtime/application/assets/plugins/external/zhipu_search.js
+SKIP-PACK: /home/runner/work/bianyi/bianyi/plugins/packages/external/wechat
+SKIP-PACK: /home/runner/work/bianyi/bianyi/plugins/packages/external/waifu
+SKIP-PACK: /home/runner/work/bianyi/bianyi/plugins/packages/external/deepseek_dafeiyu
+RUN-CMD: (cd /home/runner/work/bianyi/bianyi/core) /home/runner/.cargo/bin/cargo test --locked -p operit-js-bridge --lib plugin_parse_gate -- --include-ignored --nocapture --test-threads=1
+Done. source=runtime, copied=18, packed=43, deleted=0, dry_run=False
+Bundled models.dev catalog: 854,678 bytes
+Font asset "MaterialIcons-Regular.otf" was tree-shaken, reducing it from 1645184 to 1261080 bytes (23.3% reduction). Tree-shaking can be disabled by providing the --no-tree-shake-icons flag when building your app.
+Android 16 KB: verified 33 native libraries in /home/runner/work/bianyi/bianyi/apps/flutter/app/build/app/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out
+Android 16 KB: verified 0 native libraries in /home/runner/work/bianyi/bianyi/apps/flutter/app/build/app/intermediates/merged_test_only_native_libs/release/mergeReleaseNativeLibs/out
+=== disk ===
+/dev/root              147814 73479     74320      50% /
